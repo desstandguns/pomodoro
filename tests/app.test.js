@@ -349,7 +349,7 @@ test('動いているあいだは、終わる時刻を表示する', async () =>
   }
 });
 
-test('時間になったら、画面にさわるまで音をくり返す（最大1分）', async () => {
+test('時間になったら、画面にさわるまで音をくり返す（はじめは最大3分）', async () => {
   const { context, page, errors } = await openApp(env, { time: T0, initScripts: [recordNotesScript] });
   try {
     const notes = () => page.evaluate(() => window.__notes.length);
@@ -375,12 +375,16 @@ test('時間になったら、画面にさわるまで音をくり返す（最�
     assert.equal(await text(page, '#mode'), '休憩');
     assert.equal(await text(page, '#startBtn'), '一時停止');
 
-    // さわらなければ、1分で自動的に止まる
+    // さわらなければ、3分で自動的に止まる（2分の時点ではまだ鳴っている）
     await advance(page, 5 * MIN);
-    await page.clock.runFor(70 * 1000);
+    await page.clock.runFor(120 * 1000);
+    const mid = await notes();
+    await page.clock.runFor(10 * 1000);
+    assert.ok(await notes() > mid, '2分の時点ではまだ鳴っているはず');
+    await page.clock.runFor(60 * 1000);
     const after = await notes();
     await page.clock.runFor(10 * 1000);
-    assert.equal(await notes(), after, '1分たったら止まるはず');
+    assert.equal(await notes(), after, '3分たったら止まるはず');
     assert.equal(await page.isVisible('#stopAlarmBtn'), false);
     assert.deepEqual(errors, []);
   } finally {

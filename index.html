@@ -575,7 +575,7 @@
         <input type="checkbox" role="switch" id="optAutoNext">
       </label>
       <label class="opt">
-        <span>気付くまで音をくり返す<small>画面にさわるまで、最大1分鳴らします</small></span>
+        <span>気付くまで音をくり返す<small>画面にさわるまで鳴らします。だんだん大きくなります</small></span>
         <input type="checkbox" role="switch" id="optRepeat">
       </label>
       <label class="opt">
@@ -597,6 +597,15 @@
           <label><input type="radio" name="volume" value="1"><span>小</span></label>
           <label><input type="radio" name="volume" value="2"><span>中</span></label>
           <label><input type="radio" name="volume" value="3"><span>大</span></label>
+          <label><input type="radio" name="volume" value="4"><span>最大</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="group">
+        <legend>くり返す長さ<small>画面にさわらなかったとき、何分まで鳴らすか</small></legend>
+        <div class="seg">
+          <label><input type="radio" name="alarmMin" value="1"><span>1分</span></label>
+          <label><input type="radio" name="alarmMin" value="3"><span>3分</span></label>
+          <label><input type="radio" name="alarmMin" value="5"><span>5分</span></label>
         </div>
       </fieldset>
       <fieldset class="group">
@@ -667,15 +676,16 @@
   const TASK_KEY = 'pomodoro-task';         // いまやること
   const SETTINGS_KEY = 'pomodoro-settings'; // 設定
   const KEEP_DAYS = 30;                     // 記録を残す日数
-  const ALARM_SECONDS = 60;                 // 時間になったら、気付くまで音をくり返す長さ（最大）
+  const ALARM_FRESH = 60;                   // 終わってからこの秒数のうちに開いたときだけ音を鳴らす
   const ALARM_GAP = 2500;                   // くり返す間かく（ミリ秒）
   const STATE_KEY = 'pomodoro-state';       // 動いているタイマーの状態（閉じても続きから）
 
   // 設定のはじめの値
-  const DEFAULTS = { autoNext: true, repeat: true, wake: true, sound: 'chime', volume: 2, goal: 0, ambient: 'none' };
+  const DEFAULTS = { autoNext: true, repeat: true, wake: true, sound: 'chime', volume: 3, goal: 0, ambient: 'none', alarmMin: 3 };
   const SOUNDS = ['chime', 'bell', 'beep'];
   const AMBIENTS = ['none', 'rain', 'wind'];
-  const VOLUMES = { 1: 0.4, 2: 1, 3: 1.8 };
+  const VOLUMES = { 1: 0.4, 2: 1, 3: 1.8, 4: 3 };
+  const ALARM_MINS = [1, 3, 5];
   const GOALS = [0, 4, 6, 8, 10, 12];
   function loadSettings() {
     const s = Object.assign({}, DEFAULTS);
@@ -686,6 +696,7 @@
       if (VOLUMES[saved.volume]) s.volume = saved.volume;
       if (GOALS.includes(saved.goal)) s.goal = saved.goal;
       if (AMBIENTS.includes(saved.ambient)) s.ambient = saved.ambient;
+      if (ALARM_MINS.includes(saved.alarmMin)) s.alarmMin = saved.alarmMin;
     } catch (e) {}
     return s;
   }
@@ -932,6 +943,10 @@
   let master = null;   // 音の大きさをまとめて変えるところ
   function prepareAudio() {
     try {
+      // iPhone：マナーモード（消音スイッチ）でも知らせの音が鳴るようにする
+      try {
+        if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback';
+      } catch (e) {}
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return;
@@ -956,15 +971,25 @@
   }
   function output() {
     if (!master) {
-      // 大きくしても音が割れないように、コンプレッサーを通す
+      // 大きくしても音が割れないように、リミッター（強めのコンプレッサー）を通す
       master = audioCtx.createGain();
       const comp = audioCtx.createDynamicsCompressor();
+      try {
+        comp.threshold.value = -6;
+        comp.knee.value = 0;
+        comp.ratio.value = 20;
+        comp.attack.value = 0.003;
+        comp.release.value = 0.15;
+      } catch (e) {}
       master.connect(comp);
       comp.connect(audioCtx.destination);
     }
-    master.gain.value = VOLUMES[settings.volume] || 1;
+    // 知らせをくり返すときは、回数に合わせて少しずつ大きくする（最大まで）
+    const base = VOLUMES[settings.volume] || 1;
+    master.gain.value = Math.max(base, Math.min(base * (1 + 0.4 * loudStep), VOLUMES[4]));
     return master;
   }
+  let loudStep = 0;   // くり返した回数（だんだん大きくするため）
   // 1つの音を鳴らす（start 秒後から、len 秒かけて消える）
   function tone(freq, start, len, type, peak) {
     const osc = audioCtx.createOscillator();
@@ -996,7 +1021,8 @@
       } else if (settings.sound === 'beep') {
         // ピピッ：短い音を2つずつ、3回
         const f = workEnded ? 1318.5 : 880;
-        [0, 0.14, 0.6, 0.74, 1.2, 1.34].forEach((d) => tone(f, t0 + d, 0.1, 'triangle', 0.3));
+        const wave = settings.volume >= 4 || loudStep >= 3 ? 'square' : 'triangle';
+        [0, 0.14, 0.6, 0.74, 1.2, 1.34].forEach((d) => tone(f, t0 + d, 0.1, wave, wave === 'square' ? 0.15 : 0.3));
       } else {
         // チャイム：3つの音
         const notes = workEnded ? [659.25, 783.99, 1046.5] : [1046.5, 783.99, 659.25];
@@ -1080,16 +1106,20 @@
   let alarmId = null;
   function startAlarm(workEnded) {
     stopAlarm();
+    loudStep = 0;
     const ring = () => {
       chime(workEnded);
       vibrate();
     };
     ring();
     if (!settings.repeat) return;
-    const until = Date.now() + ALARM_SECONDS * 1000;
+    const until = Date.now() + (settings.alarmMin || 3) * 60 * 1000;
     alarmId = setInterval(() => {
       if (Date.now() >= until) stopAlarm();
-      else ring();
+      else {
+        loudStep++;
+        ring();
+      }
     }, ALARM_GAP);
     $('testSoundBtn').hidden = true;
     $('stopAlarmBtn').hidden = false;
@@ -1100,6 +1130,7 @@
     if (alarmId === null) return;
     clearInterval(alarmId);
     alarmId = null;
+    loudStep = 0;
     try { if (navigator.vibrate) navigator.vibrate(0); } catch (e) {}
     $('stopAlarmBtn').hidden = true;
     $('testSoundBtn').hidden = false;
@@ -1310,7 +1341,7 @@
       renderCount();
       renderHistory();
       // 時間になったばかりのときだけ音を鳴らす（ずっと前に終わっていたら鳴らさない）
-      if (Date.now() - lastAt < ALARM_SECONDS * 1000) startAlarm(workEnded);
+      if (Date.now() - lastAt < ALARM_FRESH * 1000) startAlarm(workEnded);
       update();
       schedulePush();
       saveState();
@@ -1459,7 +1490,7 @@
     $('optAutoNext').checked = settings.autoNext;
     $('optRepeat').checked = settings.repeat;
     $('optWake').checked = settings.wake;
-    ['sound', 'volume', 'goal', 'ambient'].forEach((name) => {
+    ['sound', 'volume', 'goal', 'ambient', 'alarmMin'].forEach((name) => {
       document.querySelectorAll('input[name="' + name + '"]').forEach((r) => {
         r.checked = String(settings[name]) === r.value;
       });
@@ -1496,6 +1527,12 @@
       // 選んだ音をその場で鳴らしてみる
       prepareAudio();
       chime(true);
+    });
+  });
+  document.querySelectorAll('input[name="alarmMin"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      settings.alarmMin = Number(r.value);
+      saveSettings();
     });
   });
   document.querySelectorAll('input[name="ambient"]').forEach((r) => {

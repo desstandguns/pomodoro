@@ -28,15 +28,18 @@ test('設定: 開いて変えると覚えていて、開き直しても同じ', 
     assert.equal(await page.isChecked('input[name="sound"][value="chime"]'), true);
     await page.click('#optAutoNext');
     await page.check('input[name="sound"][value="bell"]');
-    await page.check('input[name="volume"][value="3"]');
+    await page.check('input[name="volume"][value="4"]');
+    await page.check('input[name="alarmMin"][value="5"]');
     await page.check('input[name="goal"][value="6"]');
     await closeSettings(page);
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('pomodoro-settings')));
-    assert.deepEqual(saved, { autoNext: false, repeat: true, wake: true, sound: 'bell', volume: 3, goal: 6, ambient: 'none' });
+    assert.deepEqual(saved, { autoNext: false, repeat: true, wake: true, sound: 'bell', volume: 4, goal: 6, ambient: 'none', alarmMin: 5 });
     await page.reload();
     await openSettings(page);
     assert.equal(await page.isChecked('#optAutoNext'), false);
     assert.equal(await page.isChecked('input[name="goal"][value="6"]'), true);
+    assert.equal(await page.isChecked('input[name="volume"][value="4"]'), true);
+    assert.equal(await page.isChecked('input[name="alarmMin"][value="5"]'), true);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -436,6 +439,44 @@ test('環境音：知らせの音が鳴っているあいだは流さず、止�
     assert.deepEqual(await amb(), { started: 1, stopped: 1 });
     await page.click('#stopAlarmBtn');  // 止めたら環境音が始まる
     assert.deepEqual(await amb(), { started: 2, stopped: 1 });
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('知らせの音: くり返すたびに大きくなり、止めるとはじめの大きさにもどる', async () => {
+  const recordMaster = () => {
+    window.__masterGains = [];
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const orig = AC.prototype.createDynamicsCompressor;
+    AC.prototype.createDynamicsCompressor = function () {
+      const comp = orig.call(this);
+      window.__compressor = comp;
+      return comp;
+    };
+    const origConnect = GainNode.prototype.connect;
+    GainNode.prototype.connect = function (dest, ...rest) {
+      if (dest === window.__compressor) window.__master = this;
+      return origConnect.call(this, dest, ...rest);
+    };
+  };
+  const { context, page, errors } = await openApp(env, { time: T0, initScripts: [recordNotesScript, recordMaster] });
+  try {
+    await page.evaluate(() => localStorage.setItem('pomodoro-settings', JSON.stringify({ volume: 2 })));
+    await page.reload();
+    await page.click('#startBtn');
+    await advance(page, 25 * MIN);
+    const gain = () => page.evaluate(() => window.__master && window.__master.gain.value);
+    const first = await gain();
+    assert.equal(first, 1);
+    await page.clock.runFor(15 * 1000);
+    const later = await gain();
+    assert.ok(later > first, `大きくなるはず: ${first} → ${later}`);
+    assert.ok(later <= 3, '最大より大きくはならない');
+    await page.click('#stopAlarmBtn');
+    await page.click('#testSoundBtn');
+    assert.equal(await gain(), 1);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
